@@ -260,7 +260,7 @@ static void test_plan_fixture(void)
         {"boot_a", 789522432, 789653503, 64},       {"boot_b", 789653504, 789784575, 64},
         {"super", 789784576, 814950399, 12288},     {"userdata", 814950400, 957220863, 69468},
     };
-    gk3w_plan_req r = {512, {789448704, 957220863}, 0, 0, {0, 0}, NULL};
+    gk3w_plan_req r = {512, {789448704, 957220863}, 0, 0, {0, 0}, NULL, 0};
     gk3w_plan p;
     CHECK(gk3w_plan_alongside(&r, &p) == GK3W_PLAN_OK);
     CHECK(p.n == 6);
@@ -274,7 +274,7 @@ static void test_plan_fixture(void)
 static void test_plan_edges(void)
 {
     gk3w_plan p;
-    gk3w_plan_req r = {512, {1000, 1000 + (20644ull << 11)}, 0, 0, {0, 0}, NULL};
+    gk3w_plan_req r = {512, {1000, 1000 + (20644ull << 11)}, 0, 0, {0, 0}, NULL, 0};
     /* 起点 1000 向上对齐到 2048，丢掉的不到 1 MiB 让可用只剩 20643 MiB，差 1 MiB */
     CHECK(gk3w_plan_alongside(&r, &p) == GK3W_PLAN_ENOSPACE && p.avail_mib == 20643);
     r.region.last += 2048;
@@ -298,7 +298,7 @@ static void test_plan_edges(void)
     r.userdata_mib = 0;
     /* 4Kn：1 MiB = 256 扇区 */
     {
-        gk3w_plan_req q = {4096, {6, 6 + (20645ull << 8)}, 0, 0, {0, 0}, NULL};
+        gk3w_plan_req q = {4096, {6, 6 + (20645ull << 8)}, 0, 0, {0, 0}, NULL, 0};
         CHECK(gk3w_plan_alongside(&q, &p) == GK3W_PLAN_OK);
         CHECK(p.parts[0].first == 256 && p.parts[0].last == 256 + 4 * 256 - 1);
         CHECK(p.parts[4].mib == 12288 && p.parts[4].last - p.parts[4].first + 1 == 12288ull * 256);
@@ -362,7 +362,7 @@ static void test_plan_whole_reinstall(void)
 {
     /* 整盘清空：64 GiB 的 512 盘，新表的 usable 区 [34, total-34]，ESP 从 2048 起 300 MiB，userdata 吃掉剩下的 */
     uint64_t total = 64ull << 21;
-    gk3w_plan_req r = {512, {34, total - 34}, 0, 1, {0, 0}, NULL};
+    gk3w_plan_req r = {512, {34, total - 34}, 0, 1, {0, 0}, NULL, 0};
     gk3w_plan p;
     gk3w_reinstall ri;
     gk3w_part_ref parts[8];
