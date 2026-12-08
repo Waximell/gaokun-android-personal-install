@@ -46,7 +46,7 @@ static gk3w_plan_err plan_one(const gk3w_plan_req *r, gk3w_plan *out)
     avail = cur > r->region.last ? 0 : (r->region.last - cur + 1) / per_mib;
 
     fixed = GK3W_MISC_MIB + GK3W_METADATA_MIB + 2 * GK3W_BOOT_MIB + GK3W_SUPER_MIB +
-            (r->whole ? GK3W_ESP_MIB : 0);
+            (r->whole || r->android_esp ? GK3W_ESP_MIB : 0);
     need = fixed + GK3W_USERDATA_MIN_MIB;
     out->avail_mib = avail;
     out->fixed_mib = fixed;
@@ -63,8 +63,10 @@ static gk3w_plan_err plan_one(const gk3w_plan_req *r, gk3w_plan *out)
     }
     out->userdata_mib = ud;
 
-    /* ⚠️ 顺序即磁盘顺序，userdata 必须最后（以后扩大 userdata 不用挪任何东西） */
-    if (r->whole)
+    /* ⚠️ 顺序即磁盘顺序，userdata 必须最后（以后扩大 userdata 不用挪任何东西）。
+     * 双系统（alongside）默认不建 ESP、用 Windows 那块；r->android_esp 时也建一块自己的（Windows 安装器），
+     * 这样 Windows 的 ESP 与启动链一个字节都不用动 */
+    if (r->whole || r->android_esp)
         add(out, "esp", GK3W_ESP_MIB, &cur, per_mib);
     add(out, "misc", GK3W_MISC_MIB, &cur, per_mib);
     add(out, "metadata", GK3W_METADATA_MIB, &cur, per_mib);

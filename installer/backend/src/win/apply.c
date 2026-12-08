@@ -1,13 +1,13 @@
-/* Windows：装 Android 到一段空闲空间（双系统），对应 LiveCD 的 gk3l apply --mode alongside。
+/* Windows：装 Android 到一段空闲空间（双系统），对应 LiveCD 的 gk3l apply --mode alongside，但 ESP 不共用：
+ * Android 用自己那块（方案里的 esp，300 MiB，FAT32），Windows 的 ESP 与启动链一个字节都不动。
  *
  *   gk3w apply --disk N --region-start LBA --region-end LBA --release DIR --sdboot FILE --backup-dir DIR
- *              [--mke2fs PATH] [--machine-id HEX32] [--default-os android|windows] [--userdata-mib N]
- *              [--real-disk [--bitlocker-key -]]
+ *              [--mke2fs PATH] [--machine-id HEX32] [--default-os android|windows] [--userdata-mib N] [--real-disk]
  *
  * 发布目录：boot.img、super.img.zst，可选 install-artifacts.sha256（有就逐个核对）。
  * 步骤与进度代码同 gk3l apply：1 check / verify-sha / test-zst → 2 plan → 5 write-gpt → 15 format → 30 write-super
  * → 70 write-boot → 80 bootloader → 100 done。★ 所有输入在第一次写盘之前验完（boot.img 拆得开、super 完整试解一遍、
- * ESP 空间够、区间确实空闲、分区名不重），之后 ERR 一律带 touched=yes。
+ * ESP 放得下、区间确实空闲、分区名不重），之后 ERR 一律带 touched=yes。
  *
  * metadata / userdata 的格式化：给了 --mke2fs（本仓 mke2fs/build.sh 编的 mke2fs.exe，同目录要有 mke2fs.conf）时，
  * 照 fastboot -w 的做法：动盘之前用 mke2fs -E android_sparse 按分区大小各生成一个 sparse 镜像并完整试解，格式化那一步
@@ -19,16 +19,18 @@
  * 在后台清零（lazy_itable_init=0 会把块组标成已清零，那就是谎报）。没给 --mke2fs 时退回清零（metadata 整个、
  * userdata 开头 16 MiB），由 fstab 的 formattable 在首次开机格式化（尚未上机验证）。
  *
- * ESP：原件的 .before-gaokun3 备份先写到 .tmp、读回核对后再改名 —— 中途失败不会留下一份残缺的“备份”。
+ * ESP：新分区整块用 fatw.c 一次写出完整的 FAT32（引导扇区、两份 FAT、根目录、数据簇，不读分区里原有的内容），
+ * 再写 systemd-boot、两个槽的 Image/dtb/ramdisk 与两条 BLS 条目；每个块写完立即读回比对。动盘之前先按这些文件算一次
+ * gk3w_fat_size_for，300 MiB 放不下就不动盘。启动项不写 NVRAM：固件扫盘时会自己列出 \EFI\BOOT\BOOTAA64.EFI
+ * （2026-12 在一台已经装着 Linux 的第二块 ESP 上确认过）。
  *
  * 默认只对 VHD 虚拟盘动手。--real-disk 才写真实磁盘，而且只认 Windows 所在的那块系统盘、机型必须是 MateBook E Go，
- * 先过安装前检查（gk3w_sys_gate：Secure Boot、快速启动、BitLocker、电量），写完 ESP 后删 LoaderEntryDefault（同 gk3l apply）。
- * 系统卷的 BitLocker 保护开着时，--bitlocker-key - 从标准输入读恢复密钥，与系统卷的恢复密钥比对；一致才继续，
- * 并在第一次写盘之前暂停保护到下次重启（Windows 下次启动时按新的启动链重新绑定 TPM，不再要求输入恢复密钥）。
+ * 先过安装前检查（gk3w_sys_gate）。不碰 BitLocker（不暂停、不要恢复密钥）、不碰 EFI 变量：Windows 的启动链不变。
  *
  * 与 LiveCD 的差别（原型阶段）：
- *   - VHD 测试时 EFI 变量不碰 —— 那是这台 PC 自己的固件变量。
- *   - ESP 上已经有我们的启动项时拒绝（重新安装不在原型范围内）；不带救援分区。 */
+ *   - 共用 Windows 的 ESP 那套备份 / 还原逻辑这里没有：Android 有自己的 ESP，卸载只删自己的分区。
+ *   - VHD 测试时 EFI 变量不碰 —— 那本来就是这台 PC 自己的固件变量（现在也用不着）。
+ *   - 盘上已经有叫 esp 的分区时拒绝（重新安装不在原型范围内）；不带救援分区。 */
 #include <windows.h>
 #include <winioctl.h>
 #include <rpc.h>
@@ -38,15 +40,14 @@
 #include <string.h>
 #include <wchar.h>
 
-#include "../blkey.h"
 #include "../esp.h"
+#include "../fatw.h"
 #include "../layout.h"
 #include "../plan.h"
 #include "../proto.h"
 #include "../release.h"
 #include "../sparse.h"
 #include "disk.h"
-#include "espw.h"
 #include "gk3core.h"
 #include "win.h"
 #include "zstd.h"
@@ -57,7 +58,135 @@
 
 typedef gk3w_boot bootimg;
 
-static const char *const OUR_NAMES[] = {"misc", "metadata", "boot_a", "boot_b", "super", "userdata", "gk3rescue"};
+static const char *const OUR_NAMES[] = {"esp", "misc", "metadata", "boot_a", "boot_b", "super", "userdata", "gk3rescue"};
+
+/* ── Android 自己那块 ESP 上的文件 ─────────────────────────────────────
+ * 全部内容都在内存里（启动项文本、systemd-boot、boot.img 拆出来的三段），由 fatw.c 一次写出完整的 FAT32。 */
+
+typedef struct {
+    const uint8_t *p;
+    size_t n;
+} esp_src;
+
+#define ESP_FILES_MAX 12
+
+typedef struct {
+    esp_src src[ESP_FILES_MAX];
+    gk3w_fat_file file[ESP_FILES_MAX];
+    char path[ESP_FILES_MAX][160];
+    size_t n;
+    char ent[2][1024];
+} esp_files;
+
+typedef struct {
+    gk3w_disk *d;
+    uint64_t base;
+    uint8_t *chk;
+} esp_fat_ctx;
+
+static int esp_fat_write(void *ctx, uint64_t off, const void *buf, size_t len)
+{
+    esp_fat_ctx *c = ctx;
+    return gk3w_write_verify(c->d->h, buf, (DWORD)len, c->base + off, c->chk) ? -1 : 0;
+}
+
+static int esp_fat_read(void *ctx, const gk3w_fat_file *f, uint64_t off, void *buf, size_t len)
+{
+    const esp_src *s = f->src;
+    (void)ctx;
+    if (off > s->n || len > s->n - off)
+        return -1;
+    memcpy(buf, s->p + off, len);
+    return 0;
+}
+
+static void esp_fat_progress(void *ctx, uint64_t done, uint64_t total)
+{
+    static unsigned last;
+    unsigned pct = total ? 80 + (unsigned)(done * 15 / total) : 95;
+    (void)ctx;
+    if (pct != last) {
+        gk3w_progress(pct, "bootloader");
+        last = pct;
+    }
+}
+
+/* 准备清单：两条 BLS 条目、systemd-boot（回落路径与 EFI/systemd 各一份，内容相同）、两个槽的 Image/dtb/ramdisk、
+ * loader.conf。返回 0；machine-id 不合法或条目生成失败返回 -1。 */
+static int esp_files_build(esp_files *f, const char *mid, const bootimg *bi, const uint8_t *sdboot, size_t sdboot_len)
+{
+    static const char *const fn[3] = {"Image", "gaokun3.dtb", "ramdisk.img"};
+    const uint8_t *ksrc[3] = {bi->img + bi->b.kernel_off, bi->img + bi->b.dtb_off, bi->img + bi->b.ramdisk_off};
+    const size_t klen[3] = {bi->b.kernel_size, bi->b.dtb_size, bi->b.ramdisk_size};
+    size_t n = 0, sd;
+
+    for (int k = 0; k < 2; k++) {
+        int len = gk3w_esp_android_entry(f->ent[k], sizeof f->ent[k], mid, k ? 'b' : 'a', bi->cmdline);
+        if (len < 0)
+            return -1;
+        f->src[n] = (esp_src){(const uint8_t *)f->ent[k], (size_t)len};
+        snprintf(f->path[n], sizeof f->path[n], "loader/entries/%s-android-%c.conf", mid, k ? 'b' : 'a');
+        f->file[n] = (gk3w_fat_file){f->path[n], (uint64_t)len, &f->src[n]};
+        n++;
+    }
+
+    sd = n;
+    f->src[sd] = (esp_src){sdboot, sdboot_len};
+    snprintf(f->path[sd], sizeof f->path[sd], "EFI/BOOT/BOOTAA64.EFI");
+    f->file[sd] = (gk3w_fat_file){f->path[sd], (uint64_t)sdboot_len, &f->src[sd]};
+    n++;
+    snprintf(f->path[n], sizeof f->path[n], "EFI/systemd/systemd-bootaa64.efi");
+    f->file[n] = (gk3w_fat_file){f->path[n], (uint64_t)sdboot_len, &f->src[sd]};
+    n++;
+
+    for (int k = 0; k < 2; k++)
+        for (int i = 0; i < 3; i++) {
+            f->src[n] = (esp_src){ksrc[i], klen[i]};
+            snprintf(f->path[n], sizeof f->path[n], "%s/android/slot_%c/%s", mid, k ? 'b' : 'a', fn[i]);
+            f->file[n] = (gk3w_fat_file){f->path[n], (uint64_t)klen[i], &f->src[n]};
+            n++;
+        }
+
+    f->src[n] = (esp_src){(const uint8_t *)gk3w_loader_conf, strlen(gk3w_loader_conf)};
+    snprintf(f->path[n], sizeof f->path[n], "loader/loader.conf");
+    f->file[n] = (gk3w_fat_file){f->path[n], (uint64_t)strlen(gk3w_loader_conf), &f->src[n]};
+    n++;
+    f->n = n;
+    return 0;
+}
+
+/* 在 (base, base+bytes) 这段里写出完整的 FAT32 与 f 里的文件。失败已报 ERR（touched=yes），返回 1。 */
+static int esp_write_files(gk3w_disk *d, uint64_t base, uint64_t bytes, uint64_t hidden, const esp_files *f, uint8_t *chk)
+{
+    gk3w_fat_params fp;
+    gk3w_fat_io io;
+    gk3w_fat_err fe;
+    esp_fat_ctx c;
+    SYSTEMTIME st;
+
+    memset(&fp, 0, sizeof fp);
+    fp.part_bytes = bytes;
+    fp.sector = d->bs;
+    fp.hidden = (uint32_t)hidden;
+    snprintf(fp.label, sizeof fp.label, "GAOKUN3ESP");
+    if (gk3w_random(&fp.volume_id, sizeof fp.volume_id))
+        return gk3w_err(GK3W_TOUCHED_YES, "random", "cannot generate a FAT32 volume id", 0);
+    GetLocalTime(&st);
+    gk3w_fat_stamp(st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, &fp.date, &fp.time);
+    c.d = d;
+    c.base = base;
+    c.chk = chk;
+    io.ctx = &c;
+    io.write = esp_fat_write;
+    io.read = esp_fat_read;
+    io.progress = esp_fat_progress;
+    fe = gk3w_fat_build(&fp, f->file, f->n, &io);
+    if (fe)
+        return gk3w_err_kv(GK3W_TOUCHED_YES, fe == GK3W_FAT_READ ? "esp-read" : "esp-write", "why", gk3w_fat_strerror(fe),
+                           "writing the Android EFI system partition failed: a media error, or the disk is smaller than it reports",
+                           GetLastError());
+    return 0;
+}
 
 /* ── 输入 ─────────────────────────────────────────────────────────── */
 
@@ -211,63 +340,50 @@ int gk3w_cmd_apply(int argc, wchar_t **argv)
     wchar_t p_boot[MAX_PATH], p_super[MAX_PATH], p_sha[MAX_PATH];
     bootimg bi;
     uint8_t *sdboot = NULL, *man = NULL, *zero = NULL, *chk = NULL, *bootbuf = NULL;
-    /* 要留一份的原件（EFI/BOOT/BOOTAA64.EFI、loader/loader.conf），在动盘之前就读进来：读不了就不装 */
-    uint8_t *orig[2] = {NULL, NULL};
-    size_t orig_len[2] = {0, 0};
     DRIVE_LAYOUT_INFORMATION_EX *snap = NULL;
     DWORD snap_sz = 0;
     size_t sdboot_len = 0, man_len = 0;
     gk3w_disk d;
-    gk3w_esp esp;
     gk3w_plan plan;
     GUID ids[GK3W_PLAN_MAX];
     uint64_t poff[GK3W_PLAN_MAX];
     const char *why = NULL;
     int defos_windows = 0, rc = 1, opened = 0, real = gk3w_flag(argc, argv, L"--real-disk");
-    const wchar_t *blkey = gk3w_arg(argc, argv, L"--bitlocker-key");
-    char key[128] = "";
     gk3w_sys sys;
-    char mid_fb[33];
+    char mid[33];
+    esp_files ef;
+    size_t i_esp = SIZE_MAX;
     gk3w_touched T = GK3W_TOUCHED_NO;
-    const PARTITION_INFORMATION_EX *esp_part = NULL;
 
     memset(&bi, 0, sizeof bi);
-    memset(&esp, 0, sizeof esp);
+    memset(&ef, 0, sizeof ef);
     memset(&sys, 0, sizeof sys);
     if (gk3w_arg_u64(argc, argv, L"--disk", &num) || num > 255 || gk3w_arg_u64(argc, argv, L"--region-start", &rstart) ||
         gk3w_arg_u64(argc, argv, L"--region-end", &rend) || !rel || !sdboot_path || !backup_dir ||
         (gk3w_arg(argc, argv, L"--userdata-mib") && gk3w_arg_u64(argc, argv, L"--userdata-mib", &ud_mib)))
         return gk3w_err(T, "usage",
                         "usage: apply --disk N --region-start LBA --region-end LBA --release DIR --sdboot FILE --backup-dir DIR "
-                        "[--mke2fs PATH] [--machine-id HEX32] [--default-os android|windows] [--userdata-mib N] [--real-disk [--bitlocker-key -]]",
+                        "[--mke2fs PATH] [--machine-id HEX32] [--default-os android|windows] [--userdata-mib N] [--real-disk]",
                         0);
-    /* 恢复密钥只从标准输入读：参数会原样记进安装日志 */
-    if (blkey && (wcscmp(blkey, L"-") || gk3w_read_key_stdin(key, sizeof key))) {
-        gk3w_wipe(key, sizeof key);
-        return gk3w_err(T, "usage", "--bitlocker-key takes - and reads the recovery key from standard input", 0);
-    }
     if (real) {
         gk3w_sys_read(&sys);
-        if (gk3w_sys_gate(&sys, blkey ? key : NULL, GK3W_GATE_APPLY)) {
-            gk3w_wipe(key, sizeof key);
+        if (gk3w_sys_gate(&sys, NULL, GK3W_GATE_APPLY_OWN_ESP))
             return 1;
-        }
     }
-    gk3w_wipe(key, sizeof key);
     /* 安装期间阻止系统因空闲进入睡眠状态（图形界面另有电源请求与阻止关机）；进程退出时自动撤销 */
     SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
     if (defos_arg && wcscmp(defos_arg, L"android") && wcscmp(defos_arg, L"windows"))
         return gk3w_err(T, "usage", "--default-os must be android or windows", 0);
     defos_windows = defos_arg && !wcscmp(defos_arg, L"windows");
     if (mid_arg) {
-        gk3w_w2u(mid_arg, mid_fb, sizeof mid_fb);
-        if (!gk3w_is_machine_id(mid_fb))
+        gk3w_w2u(mid_arg, mid, sizeof mid);
+        if (!gk3w_is_machine_id(mid))
             return gk3w_err(T, "usage", "--machine-id must be 32 lowercase hex digits", 0);
     } else {
         uint8_t r[16];
         if (gk3w_random(r, sizeof r))
             return gk3w_err(T, "random", "cannot generate a machine-id", 0);
-        gk3w_hex(r, 16, mid_fb);
+        gk3w_hex(r, 16, mid);
     }
 
     /* ── 输入：全部在动盘之前验完 ── */
@@ -321,65 +437,22 @@ int gk3w_cmd_apply(int argc, wchar_t **argv)
         goto out;
     }
     memcpy(snap, d.lay, snap_sz);
-    if (gk3w_esp_open(&d, &esp, &esp_part, T))
-        goto out;
-    if (defos_windows && !esp.windows) {
-        gk3w_err(T, "default-os-no-windows", "there is no Windows boot manager on the EFI system partition, so Windows cannot be the default (disk not touched)", 0);
-        goto out;
-    }
-    /* 真实磁盘：gk3w 运行在这块盘上已经启动的 Windows 里，Windows 靠的就是 EFI/Microsoft/Boot/bootmgfw.efi。
-     * 它不在说明这块盘的 Windows 引导不完整，回落路径上的文件该不该留也就无从判断：不装 */
-    if (real && !esp.windows) {
-        gk3w_err(T, "no-windows-bootmgr", "EFI/Microsoft/Boot/bootmgfw.efi is missing from the EFI system partition: the Windows boot files of this disk are incomplete; repair them first (disk not touched)", 0);
+    /* Android 自己那块 ESP 上要写的东西：动盘之前算一次大小（分区是方案里固定的 300 MiB） */
+    if (esp_files_build(&ef, mid, &bi, sdboot, sdboot_len)) {
+        gk3w_err(T, "esp-entry", "internal error: cannot generate the Android boot entries (disk not touched)", 0);
         goto out;
     }
-    if (gk3w_esp_has_android_entries(&esp)) {
-        gk3w_err(T, "esp-has-android", "the EFI system partition already has Android boot entries; run uninstall first (disk not touched)", 0);
-        goto out;
-    }
-    if (!gk3w_esp_pick_mid(&esp, esp.mid))
-        memcpy(esp.mid, mid_fb, 33);
-    if (gk3w_esp_plan_backups(&esp, sdboot, sdboot_len, orig, orig_len, T))
-        goto out;
     {
-        ULARGE_INTEGER avail;
-        gk3w_esp_space sp;
-        gk3w_esp_check ck;
-        int64_t need = 256;
-        char rel_path[96];
-        uint64_t sizes[3] = {bi.b.kernel_size, bi.b.dtb_size, bi.b.ramdisk_size};
-        static const char *const fn[3] = {"Image", "gaokun3.dtb", "ramdisk.img"};
-        int64_t aa = gk3w_esp_size_of(&esp, "EFI/BOOT/BOOTAA64.EFI");
-        need += gk3w_esp_delta(&esp, "EFI/BOOT/BOOTAA64.EFI", sdboot_len);
-        need += gk3w_esp_delta(&esp, "EFI/systemd/systemd-bootaa64.efi", sdboot_len);
-        for (char sl = 'a'; sl <= 'b'; sl++)
-            for (int k = 0; k < 3; k++) {
-                snprintf(rel_path, sizeof rel_path, "%s/android/slot_%c/%s", esp.mid, sl, fn[k]);
-                need += gk3w_esp_delta(&esp, rel_path, sizes[k]);
-            }
-        /* 要新写的备份（第一次留，或换掉可丢的旧备份：写成 .tmp 时旧备份还在）；回落路径也写成 .tmp 再改名，
-         * 改名之前旧文件还占着空间。比 LiveCD 的算法多算后两项（几百 KiB 到几 MiB） */
-        if (orig[0])
-            need += (int64_t)orig_len[0] / 1024 + 4;
-        if (aa >= 0 && !gk3w_esp_same(&esp, "EFI/BOOT/BOOTAA64.EFI", sdboot, sdboot_len))
-            need += aa / 1024 + 4;
-        if (!GetDiskFreeSpaceExW(esp.root, &avail, NULL, NULL)) {
-            gk3w_err(T, "esp-mount", "cannot read the free space of the EFI system partition (disk not touched)", GetLastError());
+        uint64_t need = gk3w_fat_size_for(ef.file, ef.n, d.bs);
+        if (!need || need > ((uint64_t)GK3W_ESP_MIB << 20)) {
+            char nb[32];
+            snprintf(nb, sizeof nb, "%llu", (unsigned long long)((need + (1u << 20) - 1) >> 20));
+            gk3w_err_kv(T, "esp-too-small", "need_mib", nb,
+                        "the system files do not fit in the Android EFI system partition (disk not touched)", 0);
             goto out;
         }
-        sp.esp_size_mib = (uint64_t)esp_part->PartitionLength.QuadPart >> 20;
-        sp.free_kib = (int64_t)(avail.QuadPart / 1024);
-        sp.need_kib = need;
-        sp.slot_kib = (int64_t)((sizes[0] + sizes[1] + sizes[2]) / 1024);
-        sp.windows = esp.windows;
-        sp.reinstall = 0;
-        gk3w_log("ESP: using directory %s; %lld MiB to write (net of files overwritten), %lld MiB free; Windows boot manager present: %s",
-                 esp.mid, (long long)(need / 1024), (long long)(sp.free_kib / 1024), esp.windows ? "yes" : "no");
-        ck = gk3w_esp_space_check(&sp);
-        if (ck != GK3W_ESP_OK) {
-            gk3w_err(T, gk3w_esp_check_code(ck), "not enough space on the EFI system partition (see the code; disk not touched)", 0);
-            goto out;
-        }
+        gk3w_log("ESP: Android gets its own %u MiB FAT32 partition (esp); %llu MiB of files",
+                 GK3W_ESP_MIB, (unsigned long long)((need + (1u << 20) - 1) >> 20));
     }
 
     /* ── 分区名查重、区间核对、方案 ── */
@@ -427,10 +500,13 @@ int gk3w_cmd_apply(int argc, wchar_t **argv)
             gk3w_err(T, "bad-region", "the selected region is not free space (disk not touched)", 0);
             goto out;
         }
+        memset(&req, 0, sizeof req);
         req.sector = d.bs;
         req.region = (gk3w_span){rstart, rend};
         req.userdata_mib = ud_mib;
         req.whole = 0;
+        /* Android 用自己的那块 ESP：Windows 的 ESP 与启动链一个字节都不动 */
+        req.android_esp = 1;
         {
             char dn[24];
             snprintf(dn, sizeof dn, "%lu", (unsigned long)d.num);
@@ -485,15 +561,8 @@ int gk3w_cmd_apply(int argc, wchar_t **argv)
         gk3w_err(T, "layout-changed", "the partition table changed while preparing the install; run the installer again (disk not touched)", 0);
         goto out;
     }
-    esp_part = NULL;   /* 指向的是重读之前的表，已经释放 */
     if (gk3w_gpt_backup(&d, backup_dir, L"apply", T))
         goto out;
-    /* 回落路径要换成 systemd-boot：启动链变了，BitLocker 保护开着的话 Windows 下次启动会要求输入恢复密钥。
-     * 暂停到下次重启，Windows 那时按新的启动链重新绑定；暂停不了就不动盘 */
-    if (real && gk3w_sys_bitlocker_on(&sys) && gk3w_bitlocker_suspend(sys.system_drive, 1)) {
-        gk3w_err(T, "bitlocker-suspend-failed", "cannot suspend BitLocker protection of the system volume; Windows would ask for the recovery key after the boot chain changes (disk not touched)", 0);
-        goto out;
-    }
 
     /* ══ 从这里起开始动盘 ══ */
     T = GK3W_TOUCHED_YES;
@@ -526,7 +595,8 @@ int gk3w_cmd_apply(int argc, wchar_t **argv)
             e->PartitionStyle = PARTITION_STYLE_GPT;
             e->StartingOffset.QuadPart = (LONGLONG)(plan.parts[i].first * d.bs);
             e->PartitionLength.QuadPart = (LONGLONG)((plan.parts[i].last - plan.parts[i].first + 1) * d.bs);
-            e->Gpt.PartitionType = GK3W_LINUX_DATA;
+            /* Android 自己的 ESP 用 EFI System 类型（Windows 不认它、也不给它盘符，正好）；其余是 Linux 数据 */
+            e->Gpt.PartitionType = !strcmp(plan.parts[i].name, "esp") ? GK3W_ESP_TYPE : GK3W_LINUX_DATA;
             if (UuidCreate(&e->Gpt.PartitionId) != RPC_S_OK) {
                 free(lay);
                 gk3w_err(GK3W_TOUCHED_NO, "uuid", "cannot generate a partition GUID (disk not touched)", 0);
@@ -561,12 +631,17 @@ int gk3w_cmd_apply(int argc, wchar_t **argv)
                i_data = SIZE_MAX;
         for (size_t i = 0; i < plan.n; i++) {
             const char *n = plan.parts[i].name;
-            if (!strcmp(n, "misc")) i_misc = i;
+            if (!strcmp(n, "esp")) i_esp = i;
+            else if (!strcmp(n, "misc")) i_misc = i;
             else if (!strcmp(n, "metadata")) i_meta = i;
             else if (!strcmp(n, "boot_a")) i_boota = i;
             else if (!strcmp(n, "boot_b")) i_bootb = i;
             else if (!strcmp(n, "super")) i_super = i;
             else if (!strcmp(n, "userdata")) i_data = i;
+        }
+        if (i_esp == SIZE_MAX) {
+            gk3w_err(T, "internal", "internal error: the plan has no esp partition", 0);
+            goto out;
         }
 
         /* ── 15 format：清零 + misc 初始状态 ── */
@@ -612,7 +687,7 @@ int gk3w_cmd_apply(int argc, wchar_t **argv)
         }
         {
             uint8_t head[GK3_MISC_INIT_HEAD_SIZE], rec[GK3_REC_SIZE];
-            gk3_setdef def = esp.windows ? (defos_windows ? GK3_SETDEF_WINDOWS : GK3_SETDEF_ANDROID) : GK3_SETDEF_NONE;
+            gk3_setdef def = defos_windows ? GK3_SETDEF_WINDOWS : GK3_SETDEF_ANDROID;
             uint8_t *m = zero;   /* 64 KiB：BCB + BCAB 在 0，GK3 记录在 8 KiB，其余是零 */
             char hex[65];
             int w;
@@ -685,46 +760,16 @@ int gk3w_cmd_apply(int argc, wchar_t **argv)
         }
     }
 
-    /* ── 80 bootloader：ESP ── */
+    /* ── 80 bootloader：Android 自己那块 ESP ── */
     gk3w_progress(80, "bootloader");
     {
-        static const char *const fn[3] = {"Image", "gaokun3.dtb", "ramdisk.img"};
-        const uint8_t *src[3] = {bi.img + bi.b.kernel_off, bi.img + bi.b.dtb_off, bi.img + bi.b.ramdisk_off};
-        size_t sz[3] = {bi.b.kernel_size, bi.b.dtb_size, bi.b.ramdisk_size};
-        char relp[160], entry[GK3_BOOT_ARGS_SIZE + GK3_BOOT_EXTRA_ARGS_SIZE + 512];
-        if (gk3w_esp_write_sdboot(&esp, sdboot, sdboot_len, orig, orig_len, NULL))
+        uint64_t esp_base = poff[i_esp];
+        uint64_t esp_bytes = (plan.parts[i_esp].last - plan.parts[i_esp].first + 1) * (uint64_t)d.bs;
+        if (esp_write_files(&d, esp_base, esp_bytes, plan.parts[i_esp].first, &ef, chk))
             goto out;
-        for (char sl = 'a'; sl <= 'b'; sl++) {
-            int n;
-            for (int k = 0; k < 3; k++) {
-                snprintf(relp, sizeof relp, "%s/android/slot_%c/%s", esp.mid, sl, fn[k]);
-                if (gk3w_esp_write(&esp, relp, src[k], sz[k]))
-                    goto out;
-            }
-            snprintf(relp, sizeof relp, "loader/entries/%s-android-%c.conf", esp.mid, sl);
-            n = gk3w_esp_android_entry(entry, sizeof entry, esp.mid, sl, bi.cmdline);
-            if (n < 0) {
-                gk3w_err(T, "esp-write", "internal error: cannot generate the boot entry", 0);
-                goto out;
-            }
-            if (gk3w_esp_write(&esp, relp, (const uint8_t *)entry, (size_t)n))
-                goto out;
-        }
-        if (gk3w_esp_write(&esp, "loader/loader.conf", (const uint8_t *)gk3w_loader_conf, strlen(gk3w_loader_conf)))
-            goto out;
-        gk3w_log("ESP: systemd-boot, kernel / dtb / ramdisk for both slots, both entries and loader.conf written and verified");
-    }
-    /* LoaderEntryDefault 优先于 loader.conf 的 default：装完还在的话，第一次重启进的就不是新装的 Android（同 gk3l apply）。
-     * 删不掉只提醒：盘上的东西都已写好。VHD 测试时这是 PC 自己的固件变量，不碰。 */
-    if (real) {
-        gk3w_loader_var_delete(L"LoaderEntryDefault", NULL);
-    } else {
-        gk3w_line l = {0};
-        gk3w_line_begin(&l, "NOTE");
-        gk3w_line_kv(&l, "code", "efivars-skipped");
-        gk3w_line_kv(&l, "why", "vhd");
-        (void)gk3w_line_emit(&l, stdout);
-        gk3w_line_free(&l);
+        gk3w_log("ESP: FAT32 written into the new esp partition (%llu MiB): systemd-boot, kernel / dtb / ramdisk for both "
+                 "slots, both entries and loader.conf, each block read back and verified",
+                 (unsigned long long)(esp_bytes >> 20));
     }
     gk3w_progress(100, "done");
     rc = 0;
@@ -735,8 +780,6 @@ out:
         DeleteFileW(img_data);
     if (opened)
         gk3w_disk_close(&d);
-    free(orig[0]);
-    free(orig[1]);
     free(snap);
     free(bi.img);
     free(sdboot);

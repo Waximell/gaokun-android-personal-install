@@ -6,7 +6,6 @@ import '../app.dart';
 import '../backend/platform.dart';
 import '../model.dart';
 import '../session.dart';
-import 'bitlocker_box.dart';
 import 'bits.dart';
 import 'messages.dart';
 import 'run_pages.dart';
@@ -285,7 +284,6 @@ class ConfirmPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = context.session, l = context.l;
     final r = s.region!, p = s.plans[r]!, v = s.variant;
-    final ready = s.bitlockerReady;
     return WinStepPage(
       step: WinStep.confirm,
       danger: true,
@@ -298,7 +296,7 @@ class ConfirmPage extends StatelessWidget {
           child: HoldToConfirm(
             idle: l.holdToInstall,
             busy: (_) => l.holdKeep,
-            enabled: ready,
+            enabled: true,
             onConfirmed: () => go(context, RunPage(task: WriteTask.install, releaseDir: kReleaseDir), replace: true),
           ),
         ),
@@ -313,7 +311,6 @@ class ConfirmPage extends StatelessWidget {
         const SizedBox(height: 12),
         Bullet(l.confirmWindowsSafe, icon: Icons.shield_outlined, color: context.gk.success),
         Bullet(l.confirmAntivirus, icon: Icons.gpp_maybe_outlined, color: context.gk.warning),
-        if (s.needBitlockerKey) ...[const SizedBox(height: 16), BitlockerKeyBox(text: l.confirmBitlocker)],
       ]),
     );
   }

@@ -174,41 +174,30 @@ void main() {
     await shot(t, '31-blocked-en');
   }, skip: !haveFont);
 
-  testWidgets('BitLocker：出厂状态先暂停保护；确认页输入恢复密钥', (t) async {
+  testWidgets('BitLocker：出厂状态只提示，不需要暂停保护', (t) async {
     final (_, s) = await pumpApp(t, 'bitlocker');
     await shot(t, '31-bitlocker-check');
-    await t.enterText(find.byType(TextField), kGoodKey);
-    await tapShown(t, find.text(l.blVerifySuspend));
-    await see(t, find.text(l.chkBitlockerSuspended));
-    await shot(t, '32-bitlocker-suspended');
-    expect(s.needBitlockerKey, isFalse);
+    expect(s.needBitlockerKey, isTrue);
+    expect(find.text(l.chkBitlockerSuspendBox), findsNothing);
   }, skip: !haveFont);
 
-  testWidgets('BitLocker：确认页', (t) async {
-    await pumpApp(t, 'free', map: {'preflight': bitlockerOn()}, respond: {'bitlocker-key': fakeBitlockerKey});
+  testWidgets('BitLocker：确认页不再要密钥', (t) async {
+    await pumpApp(t, 'free', map: {'preflight': bitlockerOn()});
     await shot(t, '33-bitlocker-check-sb-off');
     for (var i = 0; i < 4; i++) {
       await tap(t, find.text(l.btnNext));
     }
-    await see(t, find.text(l.confirmBitlocker));
+    expect(find.text(l.confirmBitlocker), findsNothing);
     await shot(t, '34-bitlocker-confirm');
-    await t.enterText(find.byType(TextField), kOtherKey);
-    await tapShown(t, find.text(l.blVerify));
-    await shot(t, '35-bitlocker-confirm-wrong');
-    await t.enterText(find.byType(TextField), kGoodKey);
-    await tapShown(t, find.text(l.blVerify));
-    await shot(t, '36-bitlocker-confirm-ok');
   }, skip: !haveFont);
 
   testWidgets('BitLocker：英文确认页', (t) async {
-    await pumpApp(t, 'free', language: 'en', map: {'preflight': bitlockerOn()}, respond: {'bitlocker-key': fakeBitlockerKey});
+    await pumpApp(t, 'free', language: 'en', map: {'preflight': bitlockerOn()});
     for (var i = 0; i < 4; i++) {
       await tap(t, find.text(en.btnNext));
     }
-    await see(t, find.text(en.confirmBitlocker));
-    await t.enterText(find.byType(TextField), kGoodKey);
-    await tapShown(t, find.text(en.blVerify));
-    await shot(t, '37-bitlocker-confirm-ok-en');
+    expect(find.text(en.confirmBitlocker), findsNothing);
+    await shot(t, '37-bitlocker-confirm-en');
   }, skip: !haveFont);
 
   testWidgets('空间不够：查看压缩受阻原因', (t) async {

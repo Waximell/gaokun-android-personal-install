@@ -21,7 +21,7 @@ flutter build windows                               # CMake把它们放进程序
 
 ## 测试模式与端到端测试
 
-`GK3_TEST_DISK=<磁盘号>`：把那块VHD当作系统盘。此时写盘的调用去掉`--real-disk`（只允许写VHD）与`--bitlocker-key`，`bitlocker-key`去掉`--suspend`，`mft-move`去掉`--execute`，不改动这台电脑的分区与BitLocker；检查页显示本机的检查项但不因它们阻止继续，不要求恢复密钥，也不提供压缩分析与移动MFT；“立即重启”不执行，右上角标出测试模式。
+`GK3_TEST_DISK=<磁盘号>`：把那块VHD当作系统盘。此时写盘的调用去掉`--real-disk`（只允许写VHD），卸载与`media`去掉`--bitlocker-key`（`bitlocker-key`去掉`--suspend`），`mft-move`去掉`--execute`，不改动这台电脑的分区与BitLocker；检查页显示本机的检查项但不因它们阻止继续，不要求恢复密钥，也不提供压缩分析与移动MFT；“立即重启”不执行，右上角标出测试模式。
 
 `integration_test/vhd_test.dart`驱动真实界面与真实后端，在VHD上走完安装、管理、卸载。需要管理员权限，在已提权的终端中运行：
 
@@ -41,7 +41,9 @@ crDroid的荷鲁斯之眼（蓝色、透明底），取自crDroid设置应用的
 
 检查（机型、Secure Boot、快速启动、BitLocker、电源、空闲空间）→ 选位置 → 选下载源（只装最新版本，要装别的版本时用本地文件）→ 开机默认的系统 → 确认（按住2秒）→ 安装进度 → 完成或失败。已经装过时从检查页进入管理页，可以卸载；卸载时一并删除`gk3w media`写入本机磁盘的安装器分区GK3LIVE。确认页提醒安全软件可能拦截`gk3w.exe`。
 
-BitLocker（`lib/ui/bitlocker_box.dart`，后端`gk3w bitlocker-key`）：系统盘的保护已开启时，安装与卸载的确认页要求输入48位恢复密钥，由`gk3w`通过WMI与系统盘的恢复密钥比对，一致才能开始；密钥只经标准输入传给`gk3w`，不进参数与日志。写入磁盘前`gk3w`暂停保护到下次重启，Windows届时按新的启动链重新绑定。Secure Boot与BitLocker都开启时（出厂状态），检查页先校验密钥并暂停保护（Windows重启两次后自动恢复），用户再去固件设置关闭Secure Boot。系统盘没有恢复密钥、或正在加密或解密时，检查不通过。
+安装不写Windows的EFI分区：分区方案里另建一块300MiB的ESP（GPT名`esp`，EFI System类型），`gk3w`用`fatw.c`在里面一次写出完整的FAT32（systemd-boot、两个槽的Image/dtb/ramdisk、两条BLS条目、loader.conf），Windows的ESP与启动链一个字节都不动。启动项不写NVRAM：固件扫盘时会自己列出这块分区上的`\EFI\BOOT\BOOTAA64.EFI`（已在这台平板的第二块ESP上确认）。因此安装既不要BitLocker恢复密钥、也不暂停保护；卸载（还走还原Windows ESP的老逻辑）仍要密钥。
+
+检查页的Secure Boot、快速启动、BitLocker三项都只是提示，不挡住安装：Android的内核没有签名（进Android前在固件里关掉Secure Boot），快速启动与BitLocker都只涉及Windows自己用的那块ESP和启动链。
 
 压缩指引（`lib/ui/shrink_guide.dart`，后端`gk3w shrink-info`与`gk3w mft-move`）：检查页“可用未分配空间”一行的“查看压缩受阻原因”不自己做压缩分析，只解读用户刚在“磁盘管理”里做过的那次：对一个分区点“压缩卷”时，Windows会在应用程序日志里记一条259号事件，写着最后一个不可移动的文件。`gk3w shrink-info`取本次开机以来最新的、分区在系统盘上的那条，说明压缩停在哪个文件上（或者分区太满、与文件无关），按文件类别给出处理步骤，文字与步骤都写那个分区的盘符；能压缩出多少由“压缩卷”对话框自己显示。本次开机后还没有这样的记录时，请用户先去“磁盘管理”里点一次“压缩卷”。停在`$MFT`上时可以“移动MFT”：用碎片整理接口把MFT位于后部的片段移到前部，执行期间不能关闭窗口、不能往下走；完成后不自己重新分析，请用户在“磁盘管理”里重新“压缩卷”、回来再查看。
 
@@ -68,10 +70,10 @@ flutter test test/shots_test.dart                                  # 出图到 t
 | `nospace` | 系统盘没有空闲区 → 压缩受阻原因：停在分页文件上 |
 | `nospace-mft` | 同`nospace`，压缩停在`$MFT`上 → 移动MFT（成功后换到`nospace-mft-after`） |
 | `nospace-mft-after` | MFT移到前部、重新“压缩卷”之后，仍停在MFT开头的系统记录上 |
-| `bitlocker` | 出厂状态：Secure Boot与BitLocker都开着 → 先校验恢复密钥并暂停保护（成功后换到`bitlocker-suspended`） |
+| `bitlocker` | 出厂状态：Secure Boot与BitLocker都开着 → 只提示，可以直接装 |
 | `bitlocker-suspended` | BitLocker保护已暂停、Secure Boot仍开着 |
-| `bitlocker-on` | Secure Boot已关闭、BitLocker开着 → 确认页输入恢复密钥 |
-| `blocked` | 机型、Secure Boot、快速启动不过，BitLocker开着 |
+| `bitlocker-on` | Secure Boot已关闭、BitLocker开着 → 只提示（卸载时仍要密钥） |
+| `blocked` | 机型不过（挡住），Secure Boot、快速启动不过（只提示），BitLocker开着 |
 | `bad-release` | 发布文件不完整，安装在写盘前停下 |
 | `usb` | 同`free`，另插着一个U盘 → 制作独立安装介质时可选U盘 |
 | `live` | 系统盘上有`gk3w media`写入的GK3LIVE、还没装Android → 制作独立安装介质的目标页可以删除它 |

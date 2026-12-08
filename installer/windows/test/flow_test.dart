@@ -379,16 +379,17 @@ void main() {
     expect(enabled(t, l.btnNext), isFalse);
   });
 
-  testWidgets('检查不过：机型、Secure Boot、快速启动标红，BitLocker 提醒', (t) async {
+  testWidgets('检查：机型不支持挡住，Secure Boot / 快速启动 / BitLocker 只提醒', (t) async {
     await pumpApp(t, 'blocked');
     await see(t, find.text(l.chkModelBad));
     expect(find.text(l.chkSecureBootOn), findsOneWidget);
+    expect(find.text(l.chkSecureBootHint), findsOneWidget);
     expect(find.text(l.chkFastStartupOn), findsOneWidget);
+    expect(find.text(l.chkFastStartupHint), findsOneWidget);
     expect(find.text(l.chkBitlockerOn), findsOneWidget);
+    // 挡住的是机型（与电量），不再有"先关 Secure Boot / 快速启动"这一步
     expect(enabled(t, l.btnNext), isFalse);
-    // 不是这台平板：不提供暂停这台电脑的 BitLocker 保护
     expect(find.text(l.chkBitlockerSuspendBox), findsNothing);
-    expect(find.text(l.chkSecureBootHow), findsOneWidget);
   });
 
   testWidgets('发布文件损坏：失败页说清楚原因，盘没动过', (t) async {
@@ -649,50 +650,24 @@ void main() {
     expect(rec.calls.where((c) => c.first == 'bitlocker-key'), isEmpty);
   });
 
-  testWidgets('BitLocker 保护开着：恢复密钥通过校验后才能按住开始；密钥经标准输入交给 apply，用过即清除', (t) async {
-    final (rec, s) = await pumpApp(t, 'free', map: {'preflight': bitlockerOn()}, respond: {'bitlocker-key': fakeBitlockerKey});
+  testWidgets('BitLocker 保护开着：安装不再需要恢复密钥（不碰 Windows 的 ESP 与启动链）', (t) async {
+    final (rec, s) = await pumpApp(t, 'free', map: {'preflight': bitlockerOn()});
     await see(t, find.text(l.chkBitlockerOn));
-    expect(find.textContaining('3F2A9C41'), findsWidgets);
+    expect(find.text(l.chkBitlockerHint), findsOneWidget);
     await tap(t, find.text(l.btnNext));
     await tap(t, find.text(l.btnNext));
     await see(t, find.textContaining('v1.0.0-rc.3'));
     await tap(t, find.text(l.btnNext));
     await tap(t, find.text(l.btnNext));
-    await see(t, find.text(l.confirmBitlocker));
-    expect(find.text(l.confirmAntivirus), findsOneWidget);
-    // 位数不够：校验按钮不能按
-    await t.enterText(find.byType(TextField), '123456-123456');
-    await settle(t);
-    expect(enabled(t, l.blVerify), isFalse);
-    // 对不上：说明原因，按住不起作用
-    await t.enterText(find.byType(TextField), kOtherKey);
-    await tapShown(t, find.text(l.blVerify));
-    await see(t, find.text(l.errBitlockerWrong));
-    await hold(t, l.holdToInstall);
-    expect(rec.calls.where((c) => c.first == 'apply'), isEmpty);
-    // 正确的（空格分组）：通过；之后改了内容就要重新校验
-    await t.enterText(find.byType(TextField), kGoodKey.replaceAll('-', ' '));
-    await tapShown(t, find.text(l.blVerify));
-    await see(t, find.text(l.blOk));
-    // 输入框自动整理成连字符分组
-    expect(t.widget<TextField>(find.byType(TextField)).controller!.text, kGoodKey);
-    await t.enterText(find.byType(TextField), kGoodKey.substring(0, 20));
-    await settle(t);
-    expect(s.bitlockerVerified, isFalse);
-    expect(find.text(l.blOk), findsNothing);
-    await t.enterText(find.byType(TextField), kGoodKey);
-    await tapShown(t, find.text(l.blVerify));
-    await see(t, find.text(l.blOk));
+    // 确认页不再要密钥
+    expect(find.text(l.confirmBitlocker), findsNothing);
     await hold(t, l.holdToInstall);
     await waitFor(t, find.byType(DonePage), tries: 400);
     expect(find.byType(DonePage), findsOneWidget);
     final i = rec.calls.indexWhere((c) => c.first == 'apply');
-    expect(rec.calls[i], containsAllInOrder(['--real-disk', '--bitlocker-key', '-']));
-    expect(rec.inputs[i], '$kGoodKey\n');
-    // 校验的调用也只经标准输入传密钥
-    for (final c in rec.calls.where((c) => c.first == 'bitlocker-key')) {
-      expect(c, ['bitlocker-key']);
-    }
+    expect(rec.calls[i], isNot(contains('--bitlocker-key')));
+    expect(rec.inputs[i], isNull);
+    expect(rec.calls.where((c) => c.first == 'bitlocker-key'), isEmpty);
     expect(s.bitlockerVerified, isFalse);
   });
 
@@ -704,55 +679,42 @@ void main() {
     expect(errText(l, s.bitlockerErr!), l.errBitlockerGroup('3'));
   });
 
-  testWidgets('出厂状态（Secure Boot 与 BitLocker 都开着）：先校验恢复密钥并暂停保护，再去关闭 Secure Boot', (t) async {
+  testWidgets('出厂状态（Secure Boot 与 BitLocker 都开着）：只提示，不必先关 Secure Boot、也不必暂缓保护', (t) async {
     final (rec, s) = await pumpApp(t, 'bitlocker');
-    await see(t, find.text(l.chkSecureBootHowBitlocker));
-    expect(find.text(l.chkBitlockerSuspendBox), findsOneWidget);
-    expect(enabled(t, l.btnNext), isFalse);
-    await t.enterText(find.byType(TextField), kGoodKey);
-    await tapShown(t, find.text(l.blVerifySuspend));
-    await see(t, find.text(l.chkBitlockerSuspended));
-    final i = rec.calls.indexWhere((c) => c.first == 'bitlocker-key');
-    expect(rec.calls[i], ['bitlocker-key', '--suspend', '2']);
-    expect(rec.inputs[i], '$kGoodKey\n');
-    // 暂停之后重新检查过：Secure Boot 一项回到普通的说明，不再要密钥
-    expect(rec.calls.where((c) => c.first == 'preflight'), hasLength(2));
-    expect(find.text(l.chkSecureBootHow), findsOneWidget);
+    await see(t, find.text(l.chkBitlockerOn));
+    expect(find.text(l.chkBitlockerHint), findsOneWidget);
+    expect(find.text(l.chkSecureBootHint), findsOneWidget);
     expect(find.text(l.chkBitlockerSuspendBox), findsNothing);
-    expect(s.needBitlockerKey, isFalse);
-    expect(enabled(t, l.btnNext), isFalse);
+    expect(enabled(t, l.btnNext), isTrue);
+    await tap(t, find.text(l.btnNext));
+    await tap(t, find.text(l.btnNext));
+    await see(t, find.textContaining('v1.0.0-rc.3'));
+    await tap(t, find.text(l.btnNext));
+    await tap(t, find.text(l.btnNext));
+    await hold(t, l.holdToInstall);
+    await waitFor(t, find.byType(DonePage), tries: 400);
+    expect(rec.calls.where((c) => c.first == 'bitlocker-key'), isEmpty);
+    final i = rec.calls.indexWhere((c) => c.first == 'apply');
+    expect(rec.calls[i], isNot(contains('--bitlocker-key')));
+    expect(rec.inputs[i], isNull);
+    expect(s.needBitlockerKey, isTrue);
   });
 
-  testWidgets('正在加密或解密系统盘：标红挡住，不要密钥', (t) async {
+  testWidgets('正在加密或解密系统盘：只提示，不挡安装', (t) async {
     await pumpApp(t, 'free', map: {
       'preflight': (e) => e is Gk3Record && e.type == 'PREFLIGHT' ? Gk3Record('PREFLIGHT', {...e.fields, 'bitlocker': 'converting'}) : e,
     });
     await see(t, find.text(l.chkBitlockerConverting));
-    expect(enabled(t, l.btnNext), isFalse);
+    expect(enabled(t, l.btnNext), isTrue);
     expect(find.text(l.chkBitlockerSuspendBox), findsNothing);
   });
 
-  testWidgets('校验并暂停保护期间不能重新检查', (t) async {
-    final gate = StreamController<Gk3Event>();
-    final (_, s) = await pumpApp(t, 'bitlocker', respond: {'bitlocker-key': (args, input) => gate.stream});
-    await t.enterText(find.byType(TextField), kGoodKey);
-    await tapShown(t, find.text(l.blVerifySuspend));
-    expect(s.bitlockerChecking, isTrue);
-    expect(enabled(t, l.btnRecheck), isFalse);
-    gate
-      ..add(const Gk3Record('ERR', {'code': 'bitlocker-key-wrong'}))
-      ..add(const Gk3Exit(1));
-    await gate.close();
-    await settle(t);
-    expect(s.bitlockerChecking, isFalse);
-    expect(enabled(t, l.btnRecheck), isTrue);
-  });
-
-  testWidgets('系统盘没有恢复密钥：无从校验，标红挡住', (t) async {
+  testWidgets('系统盘没有恢复密钥：安装照样可以继续（只提示）', (t) async {
     await pumpApp(t, 'free', map: {'preflight': bitlockerOn(ids: '')});
-    await see(t, find.text(l.chkBitlockerNoKey));
-    expect(find.text(l.chkBitlockerNoKeyHow), findsOneWidget);
-    expect(enabled(t, l.btnNext), isFalse);
+    await see(t, find.text(l.chkBitlockerOn));
+    expect(find.text(l.chkBitlockerHint), findsOneWidget);
+    expect(find.text(l.chkBitlockerNoKey), findsNothing);
+    expect(enabled(t, l.btnNext), isTrue);
   });
 
   testWidgets('卸载也要恢复密钥：通过之后经标准输入交给 uninstall', (t) async {

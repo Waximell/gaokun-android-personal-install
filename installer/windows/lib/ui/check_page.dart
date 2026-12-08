@@ -5,7 +5,6 @@ import 'package:gk3_common/ui/widgets.dart';
 import '../app.dart';
 import '../l10n/app_localizations.dart';
 import '../model.dart';
-import 'bitlocker_box.dart';
 import 'bits.dart';
 import 'install_pages.dart';
 import 'manage_pages.dart';
@@ -22,9 +21,6 @@ class CheckPage extends StatelessWidget {
     final d = s.disk;
     final (rows, blockedByPreflight) = preflightRows(context);
     var blocked = blockedByPreflight;
-    // 还要关闭 Secure Boot、而 BitLocker 保护开着：关闭之前先校验恢复密钥、暂停保护（Windows 重启两次后自动恢复：
-    // 进固件设置关闭 Secure Boot 一次，装好后重启一次）
-    final suspendFirst = !s.checking && s.bitlockerSuspendFirst;
     if (!s.checking && s.probe != null) {
       if (d == null) {
         rows.add(CheckRow(state: CheckState.fail, title: l.chkNoSystemDisk));
@@ -76,10 +72,6 @@ class CheckPage extends StatelessWidget {
           : ListView(children: [
               ...rows,
               if (!s.checking && d != null && !s.installed && !s.testMode) const ShrinkGuide(),
-              if (suspendFirst) ...[
-                const SizedBox(height: 12),
-                BitlockerKeyBox(text: l.chkBitlockerSuspendBox, suspendReboots: 2),
-              ],
               if (blocked) ...[const SizedBox(height: 12), NoteBox(text: l.chkBlockedNote, warn: true)],
             ]),
     );
@@ -101,42 +93,34 @@ class CheckPage extends StatelessWidget {
     rows.add(pf.modelOk
         ? CheckRow(state: CheckState.ok, title: l.chkModel, detail: '${pf.manufacturer} ${pf.model}')
         : CheckRow(state: CheckState.fail, title: l.chkModelBad, detail: l.chkModelBadHow('${pf.manufacturer} ${pf.model}')));
-    // 已经装了 Android（只会去管理 / 卸载）：Secure Boot 与快速启动不挡 —— gk3w 卸载的闸门本来就不查这两项
-    // （sys.c 的 GK3W_GATE_UNINSTALL），显示成提醒
-    final inst = s.installed;
+    // 已经装了 Android（只会去管理 / 卸载）：Secure Boot 与快速启动本来就不挡（gk3w 卸载的闸门不查这两项）
     rows.add(switch (pf.secureBoot) {
       'off' => CheckRow(state: CheckState.ok, title: l.chkSecureBootOff),
-      // BitLocker 保护开着时，先暂停保护再关闭 Secure Boot（检查页下方的恢复密钥框）
-      'on' => CheckRow(
-          state: inst ? CheckState.warn : CheckState.fail,
-          title: l.chkSecureBootOn,
-          detail: s.bitlockerSuspendFirst ? l.chkSecureBootHowBitlocker : l.chkSecureBootHow),
-      _ => CheckRow(state: CheckState.warn, title: l.chkSecureBootUnknown, detail: l.chkSecureBootHow),
+      // Android 的内核没有签名，进 Android 前在固件里关掉就行；它不挡 Windows（Windows 在关着 Secure Boot 时照常启动）
+      'on' => CheckRow(state: CheckState.warn, title: l.chkSecureBootOn, detail: l.chkSecureBootHint),
+      _ => CheckRow(state: CheckState.warn, title: l.chkSecureBootUnknown, detail: l.chkSecureBootHint),
     });
+    // 安装器只写 Android 自己那块 ESP，Windows 用的那一块一个字节都不动：快速启动不再有影响
     rows.add(pf.fastStartup == 'on'
-        ? CheckRow(state: inst ? CheckState.warn : CheckState.fail, title: l.chkFastStartupOn,
-            detail: pf.hibernate == 'off' ? l.chkFastStartupHowReg : l.chkFastStartupHow)
+        ? CheckRow(state: CheckState.warn, title: l.chkFastStartupOn, detail: l.chkFastStartupHint)
         : CheckRow(state: CheckState.ok, title: l.chkFastStartupOff));
     final ids = pf.bitlockerKeyIds;
     rows.add(switch (pf.bitlocker) {
       'off' => CheckRow(state: CheckState.ok, title: l.chkBitlockerOff),
       'suspended' => CheckRow(state: CheckState.ok, title: l.chkBitlockerSuspended, detail: l.chkBitlockerSuspendedHow),
-      'converting' => CheckRow(state: s.testMode ? CheckState.warn : CheckState.fail, title: l.chkBitlockerConverting, detail: l.chkBitlockerConvertingHow),
-      // 下方有恢复密钥框（先暂停保护再关闭 Secure Boot）：说明与密钥 ID 都在框里
-      _ when s.bitlockerSuspendFirst => CheckRow(state: CheckState.warn, title: l.chkBitlockerOn, detail: l.chkBitlockerHowSecureBoot),
-      // 系统盘上没有恢复密钥：无从校验，安装与卸载都不能继续（测试模式不要密钥，不挡）
-      _ when s.bitlockerNoKey => CheckRow(state: CheckState.fail, title: l.chkBitlockerNoKey, detail: l.chkBitlockerNoKeyHow),
+      'converting' => CheckRow(state: CheckState.warn, title: l.chkBitlockerConverting, detail: l.chkBitlockerConvertingHow),
+      // BitLocker 量的是 Windows 自己的引导文件：不碰启动链就不需要恢复密钥，也不需要暂停保护
       _ => CheckRow(
           state: CheckState.warn,
           title: pf.bitlocker == 'on' ? l.chkBitlockerOn : l.chkBitlockerUnknown,
-          detail: ids == null || ids.isEmpty ? l.chkBitlockerHow : '${l.chkBitlockerHow}\n${l.blKeyIds(ids.join(' / '))}'),
+          detail: ids == null || ids.isEmpty ? l.chkBitlockerHint : '${l.chkBitlockerHint}\n${l.blKeyIds(ids.join(' / '))}'),
     });
     rows.add(pf.lowBattery
         ? CheckRow(state: CheckState.fail, title: l.chkBatteryLow, detail: l.chkBatteryLowHow)
         : CheckRow(state: CheckState.ok, title: l.chkPower, detail: _power(l, pf)));
     // 测试模式（对着一块 VHD）：本机的检查项照样显示，但不挡住
     if (!s.testMode) {
-      blocked |= !pf.modelOk || pf.lowBattery || s.bitlockerNoKey || s.bitlockerConverting || (!inst && (pf.secureBoot == 'on' || pf.fastStartup == 'on'));
+      blocked |= !pf.modelOk || pf.lowBattery;
     }
   }
   return (rows, blocked);

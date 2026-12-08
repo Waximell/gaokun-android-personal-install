@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <stdio.h>
+#include <string.h>
 
 #include "../plan.h"
 #include "../proto.h"
@@ -25,10 +26,13 @@ int gk3w_cmd_plan(int argc, wchar_t **argv)
         (gk3w_arg(argc, argv, L"--userdata-mib") && gk3w_arg_u64(argc, argv, L"--userdata-mib", &ud)) ||
         (gk3w_arg(argc, argv, L"--disk") && gk3w_arg_u64(argc, argv, L"--disk", &disk)))
         return gk3w_err(GK3W_TOUCHED_NA, "usage", "usage: plan --sector 512|4096 --region-start LBA --region-end LBA [--userdata-mib N] [--disk N]", 0);
+    memset(&req, 0, sizeof req);
     req.sector = (uint32_t)sector;
     req.region = (gk3w_span){rstart, rend};
     req.userdata_mib = ud;
     req.whole = 0;
+    /* 与 apply 一致：Android 用自己的那 300 MiB ESP，界面算"够不够"时要一起算进去 */
+    req.android_esp = 1;
     snprintf(dn, sizeof dn, "%llu", (unsigned long long)disk);
     pe = gk3w_plan_print(&req, dn, &plan, stdout);
     if (pe != GK3W_PLAN_OK)

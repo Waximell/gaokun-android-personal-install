@@ -1,6 +1,7 @@
 /* 分区方案（LiveCD 的 gk3l 与 Windows 安装器的 gk3w 共用这一份算术）：
  *   双系统：在用户选的一段空闲区里，起点向上对齐到 1 MiB，各分区按固定大小依次排，userdata 吃掉剩下的、排在最后
- *           （以后扩容不用挪任何东西）。
+ *           （以后扩容不用挪任何东西）。Windows 安装器（r->android_esp）在最前面另放一块 300 MiB 的 ESP，
+ *           Android 有自己的 ESP，Windows 那块一个字节都不写；LiveCD 的"保留现有系统"仍用 Windows 的 ESP。
  *   整盘清空：区间是新分区表的整个 usable 区，最前面另放 300 MiB 的 ESP，其余同上。要原样保留一个分区（读进内存的
  *           安装器分区 GK3LIVE）时，它把区间切成前后两段：先试前面那段（userdata 紧挨在它前面，以后删掉它就能并进
  *           userdata），放不下再试后面那段。
@@ -35,6 +36,9 @@ typedef struct {
     int whole;                  /* 1 = 整盘清空：最前面另放 ESP（名字 esp，类型 EFI System） */
     gk3w_span keep;             /* 整盘清空时原样保留的分区（含两端）；keep.last == 0 表示没有 */
     const char *keep_name;      /* 它在 PLAN op=keep 行里的名字 */
+    /* 放在最后：老的位置初始化（{sector, region, userdata_mib, whole, keep, keep_name}）仍然成立，这一项为零 */
+    int android_esp;            /* 1 = 双系统也在最前面另放 300 MiB 的 ESP（Windows 安装器：Android 用自己的 ESP，
+                                 * 一个字节都不写 Windows 那块） */
 } gk3w_plan_req;
 
 typedef struct {

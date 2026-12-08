@@ -124,35 +124,49 @@ int gk3w_sys_bitlocker_on(const gk3w_sys *s)
 /* 说明见 disk.h */
 int gk3w_sys_gate(const gk3w_sys *s, const char *bitlocker_key, gk3w_gate_mode mode)
 {
+    /* 只写 Android 自己那块 ESP 的安装：不碰 Windows 的 ESP、不改 Windows 的启动链 */
+    const int own_esp = mode == GK3W_GATE_APPLY_OWN_ESP;
     if (!gk3w_model_ok(s))
         return gk3w_err_kv(GK3W_TOUCHED_NO, "wrong-model", "model", s->model, "this computer is not a Huawei MateBook E Go (gaokun3); refusing to write a real disk", 0), -1;
-    if (mode == GK3W_GATE_APPLY && s->secure_boot == 1)
-        return gk3w_err(GK3W_TOUCHED_NO, "secure-boot-on", "Secure Boot is on: Android would not boot. Turn Secure Boot off in the firmware setup first (disk not touched)", 0), -1;
-    if (mode == GK3W_GATE_APPLY && s->fast_startup == 1)
-        return gk3w_err(GK3W_TOUCHED_NO, "fast-startup-on",
-                        s->hibernate == 0
-                            ? "Windows Fast Startup is set (HiberbootEnabled=1); hibernation is off now, but Fast Startup returns as soon as it is turned back on, and then Windows may corrupt the EFI system partition after Android writes to it. Turn it off first: reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power\" /v HiberbootEnabled /t REG_DWORD /d 0 /f (disk not touched)"
-                            : "Windows Fast Startup is on: shutting down actually hibernates, and Windows may corrupt the EFI system partition after Android writes to it. Turn Fast Startup off in Power Options first (disk not touched)",
-                        0), -1;
-    /* 只有确认保护关着才不要密钥（读不到、状态未知都当作开着）：写入前会暂停保护，但重新绑定仍可能失败，
-     * 那时 Windows 要求输入恢复密钥 —— 不能让手里没有正确密钥的人改动启动链 */
-    if (s->bitlocker == GK3W_BL_STATE_CONVERTING)
-        return gk3w_err(GK3W_TOUCHED_NO, "bitlocker-converting",
-                        "BitLocker is encrypting or decrypting the system volume; whether Windows would ask for the recovery key after the boot chain changes cannot be ruled out. Wait for the conversion to finish, then run the check again (disk not touched)", 0), -1;
-    if (gk3w_sys_bitlocker_on(s)) {
-        int group = 0;
-        gk3w_bl_result r;
-        if (!bitlocker_key)
-            return gk3w_err(GK3W_TOUCHED_NO, "bitlocker-key-required",
-                            "BitLocker protection is on (or its state is unknown) and the boot chain will change. Pass the 48-digit recovery key on standard input (--bitlocker-key -) so it can be checked against the system volume first (disk not touched)", 0), -1;
-        r = gk3w_bitlocker_verify(s->system_drive, bitlocker_key, &group);
-        if (r != GK3W_BL_OK)
-            return gk3w_bitlocker_err(r, group, GK3W_TOUCHED_NO), -1;
-        gk3w_log("BitLocker: the recovery key matches the system volume");
+    if (own_esp) {
+        /* Secure Boot 只挡 Android 自己（进 Android 前在固件里关掉即可），快速启动只管 Windows 用的那块 ESP，
+         * BitLocker 量的是 Windows 自己的引导文件 —— 都不再是拒绝的理由，只提示 */
+        if (s->secure_boot == 1)
+            gk3w_log("note: Secure Boot is on; turn it off in the firmware setup before booting into Android (Windows is not affected)");
+        if (s->fast_startup == 1)
+            gk3w_log("note: Windows Fast Startup is on; this install does not write the Windows EFI system partition, so it is harmless");
+        if (s->bitlocker != GK3W_BL_STATE_OFF)
+            gk3w_log("note: BitLocker protection is on (or its state is unknown); this install does not change the boot chain Windows "
+                     "measures, so no recovery key is needed");
+    } else {
+        if (mode == GK3W_GATE_APPLY && s->secure_boot == 1)
+            return gk3w_err(GK3W_TOUCHED_NO, "secure-boot-on", "Secure Boot is on: Android would not boot. Turn Secure Boot off in the firmware setup first (disk not touched)", 0), -1;
+        if (mode == GK3W_GATE_APPLY && s->fast_startup == 1)
+            return gk3w_err(GK3W_TOUCHED_NO, "fast-startup-on",
+                            s->hibernate == 0
+                                ? "Windows Fast Startup is set (HiberbootEnabled=1); hibernation is off now, but Fast Startup returns as soon as it is turned back on, and then Windows may corrupt the EFI system partition after Android writes to it. Turn it off first: reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power\" /v HiberbootEnabled /t REG_DWORD /d 0 /f (disk not touched)"
+                                : "Windows Fast Startup is on: shutting down actually hibernates, and Windows may corrupt the EFI system partition after Android writes to it. Turn Fast Startup off in Power Options first (disk not touched)",
+                            0), -1;
+        /* 这一条路要动 Windows 的 ESP（换回落路径）：只有确认保护关着才不要密钥（读不到、状态未知都当作开着），
+         * 写入前还要暂停保护，但重新绑定仍可能失败 —— 不能让手里没有正确密钥的人改动启动链 */
+        if (s->bitlocker == GK3W_BL_STATE_CONVERTING)
+            return gk3w_err(GK3W_TOUCHED_NO, "bitlocker-converting",
+                            "BitLocker is encrypting or decrypting the system volume; whether Windows would ask for the recovery key after the boot chain changes cannot be ruled out. Wait for the conversion to finish, then run the check again (disk not touched)", 0), -1;
+        if (gk3w_sys_bitlocker_on(s)) {
+            int group = 0;
+            gk3w_bl_result r;
+            if (!bitlocker_key)
+                return gk3w_err(GK3W_TOUCHED_NO, "bitlocker-key-required",
+                                "BitLocker protection is on (or its state is unknown) and the boot chain will change. Pass the 48-digit recovery key on standard input (--bitlocker-key -) so it can be checked against the system volume first (disk not touched)", 0), -1;
+            r = gk3w_bitlocker_verify(s->system_drive, bitlocker_key, &group);
+            if (r != GK3W_BL_OK)
+                return gk3w_bitlocker_err(r, group, GK3W_TOUCHED_NO), -1;
+            gk3w_log("BitLocker: the recovery key matches the system volume");
+        }
     }
     if (gk3w_battery_low(s->ac, s->battery))
         return gk3w_err(GK3W_TOUCHED_NO, "low-battery", "battery below 15% and not on AC power: losing power midway leaves a half-installed disk. Plug in the charger first (disk not touched)", 0), -1;
-    if (mode == GK3W_GATE_APPLY && s->hiberfil)
+    if (mode != GK3W_GATE_UNINSTALL && s->hiberfil)
         gk3w_log("note: a hibernation file exists (Fast Startup is off). Do not start Android while Windows is hibernated");
     return 0;
 }

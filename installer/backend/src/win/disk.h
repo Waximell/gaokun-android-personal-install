@@ -109,10 +109,13 @@ int gk3w_model_ok_now(void);
 /* 系统卷的 BitLocker 保护开着（或状态不明）：改动启动链之前要校验恢复密钥、暂停保护 */
 int gk3w_sys_bitlocker_on(const gk3w_sys *s);
 /* 写真实磁盘之前的把关；拒绝时已报 ERR（touched=no），返回 -1。
- * GK3W_GATE_APPLY：机型、Secure Boot、快速启动、BitLocker、电量。GK3W_GATE_UNINSTALL：机型、BitLocker、电量
- * （卸载之后不再有 Android 写 ESP，Secure Boot 与快速启动无关）。
- * bitlocker_key：用户输入的恢复密钥（NULL = 没给）；BitLocker 保护开着时必须给，并与系统卷的恢复密钥一致。 */
-typedef enum { GK3W_GATE_APPLY, GK3W_GATE_UNINSTALL } gk3w_gate_mode;
+ * GK3W_GATE_APPLY：会动 Windows 的 ESP（media 写本机磁盘）—— 机型、Secure Boot、快速启动、BitLocker、电量。
+ * GK3W_GATE_APPLY_OWN_ESP：只写 Android 自己那块 ESP（apply）—— 机型、电量；Secure Boot / 快速启动 / BitLocker
+ * 都只记一条日志（Windows 的 ESP 与启动链不变）。
+ * GK3W_GATE_UNINSTALL：机型、BitLocker、电量（卸载之后不再有 Android 写 ESP，Secure Boot 与快速启动无关）。
+ * bitlocker_key：用户输入的恢复密钥（NULL = 没给）；要动 Windows 启动链的那两种模式下 BitLocker 保护开着时必须给，
+ * 并与系统卷的恢复密钥一致。 */
+typedef enum { GK3W_GATE_APPLY, GK3W_GATE_APPLY_OWN_ESP, GK3W_GATE_UNINSTALL } gk3w_gate_mode;
 int gk3w_sys_gate(const gk3w_sys *s, const char *bitlocker_key, gk3w_gate_mode mode);
 
 /* ── BitLocker（bitlocker.c） ── */

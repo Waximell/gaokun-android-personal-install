@@ -325,8 +325,9 @@ class Session extends ChangeNotifier {
   }
 
   // ── BitLocker ──
-  /// 系统盘的 BitLocker 保护已开启（或状态不明）：安装、卸载前要输入恢复密钥，由 gk3w 与系统盘的恢复密钥比对，
-  /// 写入磁盘前再由它暂停保护。保护已暂停或尚未激活时不要（Windows 下次启动不会要求输入恢复密钥）。
+  /// 系统盘的 BitLocker 保护已开启（或状态不明）：改动 Windows 启动链之前要输入恢复密钥，由 gk3w 与系统盘的恢复密钥
+  /// 比对，写盘前再由它暂停保护。保护已暂停或尚未激活时不要（Windows 下次启动不会要求输入恢复密钥）。
+  /// 安装不用（Android 在自己那块 ESP 上，Windows 的启动链不变），卸载与写本机磁盘的安装介质仍要。
   /// 测试模式不写本机系统盘，也不要
   bool get needBitlockerKey => !testMode && preflight != null && !const {'off', 'suspended', 'converting'}.contains(preflight!.bitlocker);
 
@@ -619,12 +620,13 @@ class Session extends ChangeNotifier {
   }
 
   /// 下载（0–40 %）再安装（40–100 %）；用本地文件时直接安装（0–100 %）
+  /// 安装不传 BitLocker 参数：不碰 Windows 的 ESP 与启动链，既不要恢复密钥也不暂停保护
   Future<bool> install({required String releaseDir}) => _downloadThen(WriteTask.install, releaseDir, (dir, _) {
         final d = disk!, r = region!;
         return ('apply', [
           '--disk', '${d.num}', '--region-start', '${r.start}', '--region-end', '${r.end}',
-          '--release', dir, '--default-os', defaultOs, '--real-disk', ..._bitlockerArgs,
-        ], _bitlockerInput);
+          '--release', dir, '--default-os', defaultOs, '--real-disk',
+        ], null);
       });
 
   /// 制作安装介质：下载 LiveCD 镜像与所选版本，再由 gk3w 写入 —— U 盘整个清除后写入；本机则在所选未分配空间的
